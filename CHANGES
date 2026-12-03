@@ -31,8 +31,8 @@ Compatibility notes:
 - No high-level workflow facade in this release; consumers orchestrate raw flow steps themselves.
 
 
-Version 0.0.2-SNAPSHOT
-----------------------
+Version 0.0.2
+-------------
 This version adds a higher-level client API and extensible encrypted persistence primitives.
 
 Added:
@@ -66,6 +66,13 @@ Added:
 - New integration-style tests for high-level flows:
   - SshteamClientIntegrationTest
   - InMemoryDeviceStore test double
+- Approval-aware certificate issuance:
+  - requestCertificate(...) waits for an approval decision when signing returns pending_approval.
+  - ApprovalListener reports the transaction id and expiry to the caller.
+  - Pending requests can be resumed or cancelled through SshteamHttpClient.
+  - CertificateApprovalException distinguishes denied, expired, cancelled, refused,
+    already-used, and timed-out outcomes.
+- Native-image reflection metadata for AbstractFileDeviceStore persistence records.
 
 Changed:
 - pom version updated from 0.0.1 to 0.0.2-SNAPSHOT.
@@ -74,12 +81,56 @@ Changed:
 - Added property:
   - maverick.version=3.2.0-SNAPSHOT
 - DeviceStore docs now point file-backed implementations to AbstractFileDeviceStore + DeviceStoreEncryption.
+- Added a 20-second request timeout to OAuth, signing, approval transaction, and
+  device-revocation HTTP operations.
+- Added JPMS metadata for module com.sshteam.lib and documented modular consumers.
+- Updated GraalVM native-image configuration for the encrypted file-store data records.
 
 Behavioral notes:
 - Existing DeviceStore method signatures remain unchanged (additive evolution).
 - generateEphemeralCertificate requires network reachability to the target SSH host/port.
 - Encryption is now explicitly consumer-configurable through DeviceStoreEncryption.
+- Certificate requests that require approval are polled until completion, expiry,
+  cancellation, or another terminal server response.
 
 Potential upgrade impact:
 - Projects requiring deterministic/release-only dependencies should review snapshot usage of maverick-synergy-client.
 - Consumers may migrate from ad hoc orchestration to SshteamClient for simpler registration and cert workflows.
+- JPMS consumers must require module com.sshteam.lib.
+
+
+Version 0.0.3-SNAPSHOT
+----------------------
+This version migrates the JSON/JWT stack, raises the Java baseline, and adds
+server-assisted policy inspection APIs.
+
+Added:
+- Command risk classification in SshteamHttpClient:
+  - classifyCommand(...)
+  - riskClassificationEndpointUrl()
+  - Sends command text with a DPoP-bound access token to /api/risks/classify.
+- SSH connection assessment in SshteamHttpClient:
+  - assessConnection(...)
+  - connectionAssessmentEndpointUrl()
+  - Sends sanitized host, username, authentication, key-path, and fallback metadata
+    to /api/v1/connections/assess.
+
+Changed:
+- Project version advanced from 0.0.2-SNAPSHOT to 0.0.3-SNAPSHOT.
+- Minimum Java release increased from Java 11 to Java 17.
+- Migrated from Jackson 2.17.2 to Jackson 3.1.8:
+  - Maven coordinates moved to tools.jackson.core:jackson-databind.
+  - Jackson databind Java imports moved to tools.jackson.*; the separate
+    jackson-annotations API remains under com.fasterxml.jackson.annotation.
+  - File-store serialization now uses JsonMapper.builder().
+  - JPMS now requires tools.jackson.databind.
+- Updated Nimbus JOSE + JWT from 9.40 to 10.10.
+- Command-risk classification uses a 120-second timeout; normal API calls retain
+  the 20-second timeout and connection assessment uses the normal timeout.
+
+Potential upgrade impact:
+- Consumers must compile on Java 17 or newer.
+- Public SshteamHttpClient methods that return JsonNode now expose
+  tools.jackson.databind.JsonNode rather than
+  com.fasterxml.jackson.databind.JsonNode. Applications compiling against the
+  old Jackson 2 return type must update their imports and dependencies.
