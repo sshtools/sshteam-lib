@@ -43,8 +43,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <nimbus.version>10.10</nimbus.version>
         <jackson.version>3.1.8</jackson.version>
-        <jadaptive-hsm.version>0.0.1</jadaptive-hsm.version>
-        <maverick.version>3.2.0-SNAPSHOT</maverick.version>
+        <maverick.version>3.2.2-SNAPSHOT</maverick.version>
         <slf4j.version>2.0.13</slf4j.version>
         <surefire.argLine>-Dnet.bytebuddy.experimental=true</surefire.argLine>
     </properties>

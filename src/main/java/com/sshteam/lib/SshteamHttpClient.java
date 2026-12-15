@@ -30,7 +30,7 @@ import tools.jackson.databind.ObjectMapper;
 public class SshteamHttpClient {
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(20);
-    private static final Duration CLASSIFICATION_REQUEST_TIMEOUT = Duration.ofSeconds(120);
+    private static final Duration CLASSIFICATION_REQUEST_TIMEOUT = Duration.ofSeconds(300);
 
     private final String serverUrl;
     private final HttpClient http;
