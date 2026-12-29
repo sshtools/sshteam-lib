@@ -6,7 +6,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -31,13 +34,14 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
     protected static final String CONFIG_FILE = "config.json";
     protected static final String DPOP_KEY_FILE = "dpop-key.enc";
     protected static final String ENC_PREFIX = "enc::";
+    private static final String SERVER_KEY_PREFIX = "server-v1-";
 
     private final Path baseDir;
     private final DeviceStoreEncryption encryption;
     private final ObjectMapper mapper;
 
     protected AbstractFileDeviceStore(Path baseDir, DeviceStoreEncryption encryption) {
-        this.baseDir = baseDir;
+        this.baseDir = baseDir.toAbsolutePath().normalize();
         this.encryption = encryption;
         this.mapper = JsonMapper.builder()
             .enable(SerializationFeature.INDENT_OUTPUT)
@@ -50,8 +54,8 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
 
     @Override
     public void initServer(String serverUrl) throws IOException {
+        Path dir = containedPath(serverDir(serverUrl));
         ensureBaseDirExists();
-        Path dir = serverDir(serverUrl);
         if (!Files.exists(dir)) {
             try {
                 Files.createDirectories(dir,
@@ -65,6 +69,7 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
 
     @Override
     public void saveCredentials(DeviceCredentials credentials) throws Exception {
+        Path file = serverFile(credentials.serverUrl(), CONFIG_FILE);
         StoredCredentials stored = new StoredCredentials(
             credentials.serverUrl(),
             encryptToken(credentials.serverUrl(), credentials.accessToken()),
@@ -72,14 +77,13 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
             credentials.accessTokenExpiresAt(),
             credentials.keyId()
         );
-        Path file = serverDir(credentials.serverUrl()).resolve(CONFIG_FILE);
         mapper.writeValue(file.toFile(), stored);
         restrictPermissions(file);
     }
 
     @Override
     public Optional<DeviceCredentials> loadCredentials(String serverUrl) throws Exception {
-        Path file = serverDir(serverUrl).resolve(CONFIG_FILE);
+        Path file = serverFile(serverUrl, CONFIG_FILE);
         if (!Files.exists(file)) {
             return Optional.empty();
         }
@@ -95,14 +99,14 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
 
     @Override
     public void saveDpopPrivateKey(String serverUrl, String privateKeyJwk) throws Exception {
-        Path file = serverDir(serverUrl).resolve(DPOP_KEY_FILE);
+        Path file = serverFile(serverUrl, DPOP_KEY_FILE);
         Files.writeString(file, encryption.encrypt(serverUrl, privateKeyJwk), StandardCharsets.UTF_8);
         restrictPermissions(file);
     }
 
     @Override
     public String loadDpopPrivateKey(String serverUrl) throws Exception {
-        Path file = serverDir(serverUrl).resolve(DPOP_KEY_FILE);
+        Path file = serverFile(serverUrl, DPOP_KEY_FILE);
         if (!Files.exists(file)) {
             throw new IllegalStateException(
                 "DPoP key not found for " + serverUrl +
@@ -114,15 +118,15 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
 
     @Override
     public void setDefaultServer(String serverUrl) throws IOException {
+        Path file = containedPath(baseDir.resolve(DEFAULTS_FILE));
         ensureBaseDirExists();
-        Path file = baseDir.resolve(DEFAULTS_FILE);
         mapper.writeValue(file.toFile(), new DefaultsRecord(serverUrl));
         restrictPermissions(file);
     }
 
     @Override
     public Optional<String> getDefaultServer() throws IOException {
-        Path file = baseDir.resolve(DEFAULTS_FILE);
+        Path file = containedPath(baseDir.resolve(DEFAULTS_FILE));
         if (!Files.exists(file)) {
             return Optional.empty();
         }
@@ -139,7 +143,7 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
         List<String> servers = new ArrayList<>();
         try (Stream<Path> stream = Files.list(baseDir)) {
             stream.filter(Files::isDirectory).forEach(dir -> {
-                Path config = dir.resolve(CONFIG_FILE);
+                Path config = containedPath(dir.resolve(CONFIG_FILE));
                 if (Files.exists(config)) {
                     try {
                         StoredCredentials stored = mapper.readValue(config.toFile(), StoredCredentials.class);
@@ -157,18 +161,32 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
     }
 
     protected Path serverDir(String serverUrl) {
-        return baseDir.resolve(toServerKey(serverUrl));
+        return containedPath(baseDir.resolve(toServerKey(serverUrl)));
     }
 
     public static String toServerKey(String serverUrl) {
-        if (serverUrl == null || serverUrl.isBlank()) {
-            throw new IllegalArgumentException("Server URL cannot be blank");
+        String canonicalServerUrl = ServerUrlNormalizer.normalize(serverUrl);
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                .digest(canonicalServerUrl.getBytes(StandardCharsets.UTF_8));
+            return SERVER_KEY_PREFIX
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
         }
-        String s = serverUrl;
-        if (s.startsWith("https://")) s = s.substring(8);
-        else if (s.startsWith("http://")) s = s.substring(7);
-        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
-        return s.replace(':', '_').replace('/', '_');
+        catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is not available", ex);
+        }
+    }
+
+    private Path serverFile(String serverUrl, String fileName) {
+        return containedPath(serverDir(serverUrl).resolve(fileName));
+    }
+
+    private Path containedPath(Path path) {
+        Path normalized = path.toAbsolutePath().normalize();
+        if (!normalized.startsWith(baseDir)) {
+            throw new IllegalArgumentException("Server storage path escapes the configured base directory");
+        }
+        return normalized;
     }
 
     protected void ensureBaseDirExists() throws IOException {
