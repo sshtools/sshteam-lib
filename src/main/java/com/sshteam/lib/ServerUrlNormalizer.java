@@ -51,6 +51,7 @@ public final class ServerUrlNormalizer {
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("Server URL must include a host");
         }
+        host = host.toLowerCase(Locale.ROOT);
 
         String path = uri.getPath();
         if (path != null && !path.isBlank() && !"/".equals(path)) {
