@@ -1,6 +1,9 @@
 package com.sshteam.lib;
 
 import java.io.IOException;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.SocketAddress;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -10,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -31,6 +35,17 @@ public class SshteamHttpClient {
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(20);
     private static final Duration CLASSIFICATION_REQUEST_TIMEOUT = Duration.ofSeconds(300);
+    private static final ProxySelector DIRECT_CONNECTIONS_ONLY = new ProxySelector() {
+        @Override
+        public List<Proxy> select(URI uri) {
+            return List.of(Proxy.NO_PROXY);
+        }
+
+        @Override
+        public void connectFailed(URI uri, SocketAddress socketAddress, IOException exception) {
+            // No alternate proxy is available for the loopback-only test transport.
+        }
+    };
 
     private final String serverUrl;
     private final HttpClient http;
@@ -43,17 +58,22 @@ public class SshteamHttpClient {
     /**
      * @param serverUrl the SSH Teams server base URL
      * @param insecure  when {@code true} TLS certificate validation is disabled — for
-     *                  development / testing with self-signed certificates only
+     *                  development / testing with self-signed certificates only; it also permits
+     *                  plaintext HTTP to the exact {@code 127.0.0.1} integration-test address
      */
     public SshteamHttpClient(String serverUrl, boolean insecure) {
+        boolean loopbackHttpForTesting = ServerUrlNormalizer.requireSecureTransport(serverUrl, insecure);
         this.serverUrl = serverUrl.endsWith("/") ? serverUrl.substring(0, serverUrl.length() - 1) : serverUrl;
-        this.http = buildHttpClient(insecure);
+        this.http = buildHttpClient(insecure, loopbackHttpForTesting);
         this.mapper = new ObjectMapper();
     }
 
-    private static HttpClient buildHttpClient(boolean insecure) {
+    private static HttpClient buildHttpClient(boolean insecure, boolean loopbackHttpForTesting) {
         HttpClient.Builder builder = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10));
+        if (loopbackHttpForTesting) {
+            builder.proxy(DIRECT_CONNECTIONS_ONLY);
+        }
         if (insecure) {
             try {
                 SSLContext sslContext = SSLContext.getInstance("TLS");

@@ -42,9 +42,21 @@ public final class SshteamClient {
     }
 
     public SshteamClient(DeviceStore store, String serverUrl, boolean ignoreSslTrust) {
+        this(store, serverUrl, ignoreSslTrust, false);
+    }
+
+    private SshteamClient(DeviceStore store, String serverUrl, boolean ignoreSslTrust,
+            boolean allowLoopbackHttpForTesting) {
         this.store = Objects.requireNonNull(store, "store cannot be null");
-        this.serverUrl = ServerUrlNormalizer.normalize(Objects.requireNonNull(serverUrl, "serverUrl cannot be null"));
+        this.serverUrl = ServerUrlNormalizer.normalize(
+                Objects.requireNonNull(serverUrl, "serverUrl cannot be null"),
+                allowLoopbackHttpForTesting);
         this.ignoreSslTrust = ignoreSslTrust;
+    }
+
+    /** Package-private escape hatch for the in-process integration-test server only. */
+    static SshteamClient forTestingWithLoopbackHttp(DeviceStore store, String serverUrl) {
+        return new SshteamClient(store, serverUrl, true, true);
     }
 
     public String serverUrl() {
