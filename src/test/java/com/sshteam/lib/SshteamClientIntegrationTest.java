@@ -9,6 +9,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
@@ -250,6 +251,11 @@ class SshteamClientIntegrationTest {
 
     private SshteamClient approvalClient(AtomicInteger resumeCalls, java.util.function.IntFunction<String[]> resumeScript)
             throws Exception {
+        return approvalClient(resumeCalls, resumeScript, null);
+    }
+
+    private SshteamClient approvalClient(AtomicInteger resumeCalls,
+            java.util.function.IntFunction<String[]> resumeScript, AtomicInteger cancelCalls) throws Exception {
         server.createContext("/api/v1/ssh/sign", exchange -> {
             writeJson(exchange, 202, "{\"status\":\"pending_approval\",\"transaction_id\":\"tx-1\","
                     + "\"expires_in\":30,\"interval\":1}");
@@ -260,6 +266,13 @@ class SshteamClientIntegrationTest {
             String[] reply = resumeScript.apply(resumeCalls.getAndIncrement());
             writeJson(exchange, Integer.parseInt(reply[0]), reply[1]);
         });
+        if (cancelCalls != null) {
+            server.createContext("/api/v1/ssh/sign/cancel", exchange -> {
+                assertThat(readBody(exchange)).contains("tx-1");
+                cancelCalls.incrementAndGet();
+                writeJson(exchange, 200, "{}");
+            });
+        }
         server.start();
 
         InMemoryDeviceStore store = new InMemoryDeviceStore();
@@ -288,6 +301,50 @@ class SshteamClientIntegrationTest {
         assertThat(certificate).endsWith("AAAAOK");
         assertThat(resumeCalls.get()).isEqualTo(2);
         assertThat(pendingNotices.get()).isEqualTo(1);
+    }
+
+    @Test
+    void approvalTimingBoundsUntrustedServerValues() throws Exception {
+        SshteamClient.ApprovalTiming ordinary = SshteamClient.approvalTiming(
+                MAPPER.readTree("{\"expires_in\":30,\"interval\":1}"));
+        assertThat(ordinary.expiresInSeconds()).isEqualTo(30L);
+        assertThat(ordinary.sleepNanos(0L)).isEqualTo(TimeUnit.SECONDS.toNanos(1L));
+
+        SshteamClient.ApprovalTiming oversizedInterval = SshteamClient.approvalTiming(
+                MAPPER.readTree("{\"expires_in\":1,\"interval\":315360000}"));
+        assertThat(oversizedInterval.timeoutNanos()).isEqualTo(TimeUnit.SECONDS.toNanos(11L));
+        assertThat(oversizedInterval.sleepNanos(0L)).isEqualTo(oversizedInterval.timeoutNanos());
+
+        SshteamClient.ApprovalTiming maximumValues = SshteamClient.approvalTiming(
+                MAPPER.readTree("{\"expires_in\":9223372036854775807,\"interval\":9223372036854775807}"));
+        assertThat(maximumValues.expiresInSeconds()).isEqualTo(300L);
+        assertThat(maximumValues.timeoutNanos()).isEqualTo(TimeUnit.SECONDS.toNanos(310L));
+        assertThat(maximumValues.intervalNanos()).isEqualTo(TimeUnit.SECONDS.toNanos(30L));
+
+        SshteamClient.ApprovalTiming defaults = SshteamClient.approvalTiming(MAPPER.readTree("{}"));
+        assertThat(defaults.expiresInSeconds()).isEqualTo(90L);
+        assertThat(defaults.intervalNanos()).isEqualTo(TimeUnit.SECONDS.toNanos(2L));
+
+        SshteamClient.ApprovalTiming lowerBounds = SshteamClient.approvalTiming(
+                MAPPER.readTree("{\"expires_in\":-1,\"interval\":0.5}"));
+        assertThat(lowerBounds.expiresInSeconds()).isEqualTo(1L);
+        assertThat(lowerBounds.intervalNanos()).isEqualTo(TimeUnit.SECONDS.toNanos(1L));
+    }
+
+    @Test
+    void requestCertificateCancelsWhenApprovalHandlingFails() throws Exception {
+        AtomicInteger resumeCalls = new AtomicInteger();
+        AtomicInteger cancelCalls = new AtomicInteger();
+        SshteamClient client = approvalClient(resumeCalls,
+                call -> new String[] {"202", "{\"status\":\"pending_approval\"}"}, cancelCalls);
+
+        assertThatThrownBy(() -> client.requestCertificate(
+                "lee", "SHA256:abc", "ssh-ed25519 AAAATEST", "ED25519", "UTC",
+                (transactionId, expiresAt) -> { throw new IllegalStateException("listener failed"); }))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("listener failed");
+        assertThat(resumeCalls.get()).isZero();
+        assertThat(cancelCalls.get()).isEqualTo(1);
     }
 
     @Test

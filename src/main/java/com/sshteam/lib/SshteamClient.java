@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -32,6 +33,11 @@ public final class SshteamClient {
 
     public static final String DEFAULT_REGISTRATION_SCOPE = "signing";
     private static final long APPROVAL_GRACE_SECONDS = 10L;
+    // Remote timing values are scheduling hints and cannot extend the local wait budget.
+    private static final long DEFAULT_APPROVAL_EXPIRES_SECONDS = 90L;
+    private static final long MAX_APPROVAL_EXPIRES_SECONDS = 300L;
+    private static final long DEFAULT_APPROVAL_INTERVAL_SECONDS = 2L;
+    private static final long MAX_APPROVAL_INTERVAL_SECONDS = 30L;
 
     private final DeviceStore store;
     private final String serverUrl;
@@ -216,16 +222,23 @@ public final class SshteamClient {
     private String awaitApproval(SshteamHttpClient client, DpopSigner signer, JsonNode pending,
             ApprovalListener listener) throws Exception {
         String transactionId = text(pending, "transaction_id");
-        long expiresIn = Math.max(1L, pending.path("expires_in").asLong(90L));
-        long intervalSeconds = Math.max(1L, pending.path("interval").asLong(2L));
-        Instant expiresAt = Instant.now().plusSeconds(expiresIn);
-        listener.onPending(transactionId, expiresAt);
-
-        // Local deadline (not the server clock) plus a little grace for the final poll.
-        long deadline = System.nanoTime() + (expiresIn + APPROVAL_GRACE_SECONDS) * 1_000_000_000L;
+        boolean certificateIssued = false;
+        boolean interrupted = false;
         try {
-            while (System.nanoTime() < deadline) {
-                Thread.sleep(intervalSeconds * 1000L);
+            ApprovalTiming timing = approvalTiming(pending);
+            Instant expiresAt = Instant.now().plusSeconds(timing.expiresInSeconds());
+            listener.onPending(transactionId, expiresAt);
+
+            long startedAt = System.nanoTime();
+            while (true) {
+                long sleepNanos = timing.sleepNanos(System.nanoTime() - startedAt);
+                if (sleepNanos == 0L) {
+                    break;
+                }
+                TimeUnit.NANOSECONDS.sleep(sleepNanos);
+                if (timing.remainingNanos(System.nanoTime() - startedAt) == 0L) {
+                    break;
+                }
                 String accessToken = store.getCurrentAccessToken(serverUrl, signer, ignoreSslTrust);
                 String proof = signer.createProof("POST", client.signResumeEndpointUrl(), accessToken);
                 JsonNode result;
@@ -237,21 +250,55 @@ public final class SshteamClient {
                 }
                 String certificate = result.path("certificate").asText("").trim();
                 if (!certificate.isEmpty()) {
+                    certificateIssued = true;
                     return certificate;
                 }
                 if (!"pending_approval".equals(result.path("status").asText(""))) {
                     throw new IllegalStateException("Unexpected approval response from server");
                 }
             }
+            throw new CertificateApprovalException(CertificateApprovalException.Outcome.TIMED_OUT,
+                    "Timed out waiting for approval");
         }
         catch (InterruptedException e) {
-            cancelQuietly(client, signer, transactionId);
-            Thread.currentThread().interrupt();
+            interrupted = true;
             throw e;
         }
-        cancelQuietly(client, signer, transactionId);
-        throw new CertificateApprovalException(CertificateApprovalException.Outcome.TIMED_OUT,
-                "Timed out waiting for approval");
+        finally {
+            if (!certificateIssued) {
+                cancelQuietly(client, signer, transactionId);
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    static ApprovalTiming approvalTiming(JsonNode pending) {
+        long expiresIn = boundedSeconds(pending, "expires_in", DEFAULT_APPROVAL_EXPIRES_SECONDS,
+                MAX_APPROVAL_EXPIRES_SECONDS);
+        long intervalSeconds = boundedSeconds(pending, "interval", DEFAULT_APPROVAL_INTERVAL_SECONDS,
+                MAX_APPROVAL_INTERVAL_SECONDS);
+        long timeoutSeconds = Math.addExact(expiresIn, APPROVAL_GRACE_SECONDS);
+        return new ApprovalTiming(expiresIn, TimeUnit.SECONDS.toNanos(timeoutSeconds),
+                TimeUnit.SECONDS.toNanos(intervalSeconds));
+    }
+
+    private static long boundedSeconds(JsonNode response, String field, long defaultValue, long maximum) {
+        return Math.min(maximum, Math.max(1L, response.path(field).asLong(defaultValue)));
+    }
+
+    static record ApprovalTiming(long expiresInSeconds, long timeoutNanos, long intervalNanos) {
+        long remainingNanos(long elapsedNanos) {
+            if (elapsedNanos < 0L || elapsedNanos >= timeoutNanos) {
+                return 0L;
+            }
+            return timeoutNanos - elapsedNanos;
+        }
+
+        long sleepNanos(long elapsedNanos) {
+            return Math.min(intervalNanos, remainingNanos(elapsedNanos));
+        }
     }
 
     private void cancelQuietly(SshteamHttpClient client, DpopSigner signer, String transactionId) {
@@ -259,6 +306,9 @@ public final class SshteamClient {
             String accessToken = store.getCurrentAccessToken(serverUrl, signer, ignoreSslTrust);
             client.signCancel(accessToken, signer.createProof("POST", client.signCancelEndpointUrl(), accessToken),
                     transactionId);
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         catch (Exception ignored) {
             // The request expires on its own.
