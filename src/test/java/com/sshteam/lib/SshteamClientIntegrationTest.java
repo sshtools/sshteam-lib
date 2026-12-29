@@ -51,7 +51,7 @@ class SshteamClientIntegrationTest {
         server.start();
 
         InMemoryDeviceStore store = new InMemoryDeviceStore();
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         SshteamClient.RegistrationResult result = client.register(
             "sshteam-cli", "test-device",
@@ -93,7 +93,7 @@ class SshteamClientIntegrationTest {
         server.start();
 
         InMemoryDeviceStore store = new InMemoryDeviceStore();
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         SshteamClient.RegistrationResult result = client.register(
             "sshteam-cli", "test-device",
@@ -120,7 +120,7 @@ class SshteamClientIntegrationTest {
         server.start();
 
         InMemoryDeviceStore store = new InMemoryDeviceStore();
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         SshteamClient.RegistrationResult result = client.pollRegistration(
                 "sshteam-cli", "device-1", "https://verify.example", "user-1",
@@ -150,7 +150,7 @@ class SshteamClientIntegrationTest {
                 Instant.now().getEpochSecond() + 3600,
                 signer.getKeyId()));
 
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         String certificate = client.requestCertificate(
                 "lee",
@@ -183,7 +183,7 @@ class SshteamClientIntegrationTest {
                 Instant.now().getEpochSecond() + 3600,
                 signer.getKeyId()));
 
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         int status = client.revokeDevice("device-123");
         assertThat(status).isEqualTo(204);
@@ -211,7 +211,7 @@ class SshteamClientIntegrationTest {
                 Instant.now().getEpochSecond() - 60,
                 signer.getKeyId()));
 
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         String token = client.getCurrentAccessToken();
         assertThat(token).isEqualTo("access-new");
@@ -238,7 +238,7 @@ class SshteamClientIntegrationTest {
                 Instant.now().getEpochSecond() + 3600,
                 signer.getKeyId()));
 
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         assertThatThrownBy(() -> client.requestCertificate(
                 "lee", "SHA256:abcdef", "ssh-ed25519 AAAATEST", "ED25519", "UTC"))
@@ -267,7 +267,7 @@ class SshteamClientIntegrationTest {
         store.saveDpopPrivateKey(baseUrl, signer.toPrivateKeyJwkJson());
         store.saveCredentials(new DeviceCredentials(baseUrl, "access-token", "refresh-token",
                 Instant.now().getEpochSecond() + 3600, signer.getKeyId()));
-        return new SshteamClient(store, baseUrl);
+        return SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
     }
 
     @Test
@@ -322,7 +322,7 @@ class SshteamClientIntegrationTest {
         store.saveCredentials(new DeviceCredentials(baseUrl, "access-token", "refresh-token",
                 Instant.now().getEpochSecond() + 3600, signer.getKeyId()));
 
-        String certificate = new SshteamClient(store, baseUrl)
+        String certificate = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl)
                 .requestCertificate("lee", "SHA256:abc", "ssh-ed25519 AAAATEST", "ED25519", "UTC");
 
         assertThat(certificate).endsWith("AAAADIRECT");
@@ -343,7 +343,7 @@ class SshteamClientIntegrationTest {
 
         store.setDefaultServer(baseUrl);
 
-        SshteamClient client = new SshteamClient(store, baseUrl);
+        SshteamClient client = SshteamClient.forTestingWithLoopbackHttp(store, baseUrl);
 
         Map<String, SshteamClient.RegistrationStatusRow> byServer = client.listRegistrations().stream()
                 .collect(java.util.stream.Collectors.toMap(SshteamClient.RegistrationStatusRow::server, r -> r));

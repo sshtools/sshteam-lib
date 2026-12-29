@@ -14,7 +14,7 @@ import java.util.Locale;
  *   <li>{@code sshteam.com:443}</li>
  * </ul>
  *
- * <p>When a scheme is omitted, {@code https://} is assumed.</p>
+ * <p>When a scheme is omitted, {@code https://} is assumed. Plaintext HTTP is rejected.</p>
  */
 public final class ServerUrlNormalizer {
 
@@ -22,6 +22,11 @@ public final class ServerUrlNormalizer {
     }
 
     public static String normalize(String rawServerUrl) {
+        return normalize(rawServerUrl, false);
+    }
+
+    /** Package-private escape hatch for the in-process integration-test server only. */
+    static String normalize(String rawServerUrl, boolean allowLoopbackHttpForTesting) {
         if (rawServerUrl == null || rawServerUrl.isBlank()) {
             throw new IllegalArgumentException("Server URL cannot be blank");
         }
@@ -38,19 +43,10 @@ public final class ServerUrlNormalizer {
             throw new IllegalArgumentException("Invalid server URL: " + rawServerUrl, ex);
         }
 
-        String scheme = uri.getScheme();
-        if (scheme == null || scheme.isBlank()) {
-            throw new IllegalArgumentException("Server URL must include a host");
-        }
-        String normalizedScheme = scheme.toLowerCase(Locale.ROOT);
-        if (!"https".equals(normalizedScheme) && !"http".equals(normalizedScheme)) {
-            throw new IllegalArgumentException("Server URL scheme must be http or https");
-        }
+        requireSecureTransport(uri, allowLoopbackHttpForTesting);
 
+        String normalizedScheme = uri.getScheme().toLowerCase(Locale.ROOT);
         String host = uri.getHost();
-        if (host == null || host.isBlank()) {
-            throw new IllegalArgumentException("Server URL must include a host");
-        }
 
         String path = uri.getPath();
         if (path != null && !path.isBlank() && !"/".equals(path)) {
@@ -75,5 +71,41 @@ public final class ServerUrlNormalizer {
         }
 
         return normalized.toString();
+    }
+
+    static boolean requireSecureTransport(String serverUrl, boolean allowLoopbackHttpForTesting) {
+        if (serverUrl == null || serverUrl.isBlank()) {
+            throw new IllegalArgumentException("Server URL cannot be blank");
+        }
+
+        final URI uri;
+        try {
+            uri = URI.create(serverUrl);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Invalid server URL: " + serverUrl, ex);
+        }
+        return requireSecureTransport(uri, allowLoopbackHttpForTesting);
+    }
+
+    private static boolean requireSecureTransport(URI uri, boolean allowLoopbackHttpForTesting) {
+        String scheme = uri.getScheme();
+        if (scheme == null || scheme.isBlank()) {
+            throw new IllegalArgumentException("Server URL must include a host");
+        }
+        String normalizedScheme = scheme.toLowerCase(Locale.ROOT);
+        boolean loopbackHttpForTesting = allowLoopbackHttpForTesting && "http".equals(normalizedScheme);
+        if (!"https".equals(normalizedScheme) && !loopbackHttpForTesting) {
+            throw new IllegalArgumentException("Server URL scheme must be https");
+        }
+
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("Server URL must include a host");
+        }
+        if (loopbackHttpForTesting && !"127.0.0.1".equals(host)) {
+            throw new IllegalArgumentException(
+                    "Plaintext HTTP is permitted only for the 127.0.0.1 integration-test server");
+        }
+        return loopbackHttpForTesting;
     }
 }
