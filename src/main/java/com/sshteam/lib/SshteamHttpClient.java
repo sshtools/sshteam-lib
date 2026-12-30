@@ -6,11 +6,15 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Flow;
 import java.util.stream.Collectors;
 
 import javax.net.ssl.SSLContext;
@@ -31,6 +35,10 @@ public class SshteamHttpClient {
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(20);
     private static final Duration CLASSIFICATION_REQUEST_TIMEOUT = Duration.ofSeconds(300);
+    private static final int TOKEN_RESPONSE_MAX_BYTES = 64 * 1024;
+    private static final int JSON_RESPONSE_MAX_BYTES = 1024 * 1024;
+    private static final int ERROR_RESPONSE_MAX_BYTES = 64 * 1024;
+    private static final int ERROR_MESSAGE_MAX_CHARS = 1024;
 
     private final String serverUrl;
     private final HttpClient http;
@@ -140,7 +148,7 @@ public class SshteamHttpClient {
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build();
         // Return raw response — caller inspects for authorization_pending / success
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = http.send(request, limitedJsonBodyHandler(TOKEN_RESPONSE_MAX_BYTES));
         return mapper.readTree(response.body());
     }
 
@@ -280,7 +288,7 @@ public class SshteamHttpClient {
             .timeout(REQUEST_TIMEOUT)
             .DELETE()
             .build();
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<Void> response = http.send(request, HttpResponse.BodyHandlers.discarding());
         return response.statusCode();
     }
 
@@ -351,11 +359,125 @@ public class SshteamHttpClient {
 
     private JsonNode executeJsonRequest(HttpRequest request, String operation)
         throws IOException, InterruptedException {
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = http.send(request, limitedJsonBodyHandler(JSON_RESPONSE_MAX_BYTES));
         if (response.statusCode() >= 400) {
             throw new SshteamApiException(operation, response.statusCode(), response.body());
         }
         return mapper.readTree(response.body());
+    }
+
+    private static HttpResponse.BodyHandler<String> limitedJsonBodyHandler(int successLimit) {
+        return responseInfo -> {
+            int responseLimit = responseInfo.statusCode() >= 400
+                ? ERROR_RESPONSE_MAX_BYTES
+                : successLimit;
+            long contentLength = responseInfo.headers()
+                .firstValueAsLong("Content-Length")
+                .orElse(-1L);
+            HttpResponse.BodySubscriber<String> stringSubscriber =
+                HttpResponse.BodyHandlers.ofString().apply(responseInfo);
+            return new LimitedBodySubscriber<>(stringSubscriber, responseLimit, contentLength);
+        };
+    }
+
+    /** Forwards at most {@code maxBytes} to the delegate and cancels before an oversized chunk is copied. */
+    private static final class LimitedBodySubscriber<T> implements HttpResponse.BodySubscriber<T> {
+        private static final Flow.Subscription NOOP_SUBSCRIPTION = new Flow.Subscription() {
+            @Override public void request(long count) { }
+            @Override public void cancel() { }
+        };
+
+        private final HttpResponse.BodySubscriber<T> delegate;
+        private final int maxBytes;
+        private final long contentLength;
+
+        private Flow.Subscription subscription;
+        private long receivedBytes;
+        private boolean complete;
+
+        private LimitedBodySubscriber(HttpResponse.BodySubscriber<T> delegate, int maxBytes, long contentLength) {
+            this.delegate = delegate;
+            this.maxBytes = maxBytes;
+            this.contentLength = contentLength;
+        }
+
+        @Override
+        public CompletionStage<T> getBody() {
+            return delegate.getBody();
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            if (this.subscription != null) {
+                subscription.cancel();
+                return;
+            }
+            this.subscription = subscription;
+            if (contentLength > maxBytes) {
+                delegate.onSubscribe(NOOP_SUBSCRIPTION);
+                failOversized();
+                return;
+            }
+            delegate.onSubscribe(new Flow.Subscription() {
+                @Override
+                public void request(long count) {
+                    if (!complete) {
+                        subscription.request(count);
+                    }
+                }
+
+                @Override
+                public void cancel() {
+                    complete = true;
+                    subscription.cancel();
+                }
+            });
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> buffers) {
+            if (complete) {
+                return;
+            }
+            long chunkBytes = 0;
+            for (ByteBuffer buffer : buffers) {
+                chunkBytes += buffer.remaining();
+                if (chunkBytes > maxBytes - receivedBytes) {
+                    failOversized();
+                    return;
+                }
+            }
+            receivedBytes += chunkBytes;
+            delegate.onNext(buffers);
+        }
+
+        @Override
+        public void onError(Throwable throwable) {
+            if (!complete) {
+                complete = true;
+                delegate.onError(throwable);
+            }
+        }
+
+        @Override
+        public void onComplete() {
+            if (!complete) {
+                complete = true;
+                delegate.onComplete();
+            }
+        }
+
+        private void failOversized() {
+            fail(new IOException("HTTP response body exceeds " + maxBytes + "-byte limit"));
+        }
+
+        private void fail(Throwable throwable) {
+            if (!complete) {
+                complete = true;
+                subscription.cancel();
+                delegate.onError(throwable);
+            }
+        }
     }
 
     private static String formEncode(Map<String, String> params) {
@@ -371,9 +493,16 @@ public class SshteamHttpClient {
         private final String body;
 
         public SshteamApiException(String operation, int statusCode, String body) {
-            super("Server returned " + statusCode + " for " + operation + ": " + body);
+            super("Server returned " + statusCode + " for " + operation + ": " + diagnosticBody(body));
             this.statusCode = statusCode;
             this.body = body;
+        }
+
+        private static String diagnosticBody(String body) {
+            if (body == null || body.length() <= ERROR_MESSAGE_MAX_CHARS) {
+                return body;
+            }
+            return body.substring(0, ERROR_MESSAGE_MAX_CHARS) + " [truncated]";
         }
 
         public int getStatusCode() { return statusCode; }
