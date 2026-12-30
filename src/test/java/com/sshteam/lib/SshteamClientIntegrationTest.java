@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -131,6 +132,45 @@ class SshteamClientIntegrationTest {
     }
 
     @Test
+    void pollTokenRejectsOversizedDeclaredResponse() throws Exception {
+        String oversizedJson = "{\"padding\":\"" + "x".repeat(64 * 1024) + "\"}";
+        server.createContext("/oauth2/token", exchange -> writeJson(exchange, 200, oversizedJson));
+        server.start();
+
+        SshteamHttpClient client = new SshteamHttpClient(baseUrl);
+
+        assertThatThrownBy(() -> client.pollToken("sshteam-cli", "device-1", "proof"))
+            .isInstanceOf(IOException.class)
+            .hasMessageContaining("65536-byte limit");
+    }
+
+    @Test
+    void deviceAuthorizationRejectsOversizedChunkedResponse() throws Exception {
+        server.createContext("/oauth2/device_authorization", exchange ->
+            writeRepeatedBody(exchange, 200, 1024 * 1024 + 1, true));
+        server.start();
+
+        SshteamHttpClient client = new SshteamHttpClient(baseUrl);
+
+        assertThatThrownBy(() -> client.deviceAuthorize("sshteam-cli", "signing"))
+            .isInstanceOf(IOException.class)
+            .hasMessageContaining("1048576-byte limit");
+    }
+
+    @Test
+    void deviceAuthorizationRejectsOversizedErrorResponse() throws Exception {
+        server.createContext("/oauth2/device_authorization", exchange ->
+            writeRepeatedBody(exchange, 400, 64 * 1024 + 1, false));
+        server.start();
+
+        SshteamHttpClient client = new SshteamHttpClient(baseUrl);
+
+        assertThatThrownBy(() -> client.deviceAuthorize("sshteam-cli", "signing"))
+            .isInstanceOf(IOException.class)
+            .hasMessageContaining("65536-byte limit");
+    }
+
+    @Test
     void requestCertificateUsesStoredIdentityAndReturnsCertificate() throws Exception {
         server.createContext("/api/v1/ssh/sign", exchange -> {
             assertThat(exchange.getRequestMethod()).isEqualTo("POST");
@@ -187,6 +227,28 @@ class SshteamClientIntegrationTest {
 
         int status = client.revokeDevice("device-123");
         assertThat(status).isEqualTo(204);
+    }
+
+    @Test
+    void revokeDeviceDiscardsLargeResponseBody() throws Exception {
+        server.createContext("/api/v1/devices/device-123", exchange ->
+            writeRepeatedBody(exchange, 202, 2 * 1024 * 1024, false));
+        server.start();
+
+        SshteamHttpClient client = new SshteamHttpClient(baseUrl);
+
+        assertThat(client.revokeDevice("device-123", "access-token", "proof")).isEqualTo(202);
+    }
+
+    @Test
+    void apiExceptionTruncatesMessageAndPreservesBody() {
+        String body = "{\"error\":\"" + "x".repeat(2048) + "\"}";
+
+        SshteamHttpClient.SshteamApiException exception =
+            new SshteamHttpClient.SshteamApiException("sign", 400, body);
+
+        assertThat(exception.getBody()).isEqualTo(body);
+        assertThat(exception.getMessage()).contains("[truncated]").doesNotContain(body);
     }
 
     @Test
@@ -363,6 +425,22 @@ class SshteamClientIntegrationTest {
         exchange.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
+        }
+    }
+
+    private static void writeRepeatedBody(HttpExchange exchange, int status, int size, boolean chunked)
+            throws IOException {
+        byte[] block = new byte[8192];
+        Arrays.fill(block, (byte) 'x');
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, chunked ? 0 : size);
+        try (OutputStream os = exchange.getResponseBody()) {
+            int remaining = size;
+            while (remaining > 0) {
+                int length = Math.min(remaining, block.length);
+                os.write(block, 0, length);
+                remaining -= length;
+            }
         }
     }
 
