@@ -1,16 +1,32 @@
 package com.sshteam.lib;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Stream;
+import java.util.UUID;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -32,13 +48,24 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
     protected static final String DPOP_KEY_FILE = "dpop-key.enc";
     protected static final String ENC_PREFIX = "enc::";
 
+    private static final Set<PosixFilePermission> DIRECTORY_PERMISSIONS =
+        PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> FILE_PERMISSIONS =
+        PosixFilePermissions.fromString("rw-------");
+    private static final FileAttribute<Set<PosixFilePermission>> DIRECTORY_ATTRIBUTE =
+        PosixFilePermissions.asFileAttribute(DIRECTORY_PERMISSIONS);
+    private static final FileAttribute<Set<PosixFilePermission>> FILE_ATTRIBUTE =
+        PosixFilePermissions.asFileAttribute(FILE_PERMISSIONS);
+
     private final Path baseDir;
+    private final Path secureBaseDir;
     private final DeviceStoreEncryption encryption;
     private final ObjectMapper mapper;
 
     protected AbstractFileDeviceStore(Path baseDir, DeviceStoreEncryption encryption) {
-        this.baseDir = baseDir;
-        this.encryption = encryption;
+        this.baseDir = Objects.requireNonNull(baseDir, "baseDir cannot be null");
+        this.secureBaseDir = baseDir.toAbsolutePath().normalize();
+        this.encryption = Objects.requireNonNull(encryption, "encryption cannot be null");
         this.mapper = JsonMapper.builder()
             .enable(SerializationFeature.INDENT_OUTPUT)
             .build();
@@ -50,16 +77,9 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
 
     @Override
     public void initServer(String serverUrl) throws IOException {
-        ensureBaseDirExists();
-        Path dir = serverDir(serverUrl);
-        if (!Files.exists(dir)) {
-            try {
-                Files.createDirectories(dir,
-                    PosixFilePermissions.asFileAttribute(
-                        PosixFilePermissions.fromString("rwx------")));
-            } catch (UnsupportedOperationException ex) {
-                Files.createDirectories(dir);
-            }
+        try (VerifiedDirectory base = openBaseDirectory(true);
+             VerifiedDirectory ignored = openServerDirectory(base, serverUrl, true)) {
+            // Opening verifies that both directories are private and anchored.
         }
     }
 
@@ -72,92 +92,101 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
             credentials.accessTokenExpiresAt(),
             credentials.keyId()
         );
-        Path file = serverDir(credentials.serverUrl()).resolve(CONFIG_FILE);
-        mapper.writeValue(file.toFile(), stored);
-        restrictPermissions(file);
+        byte[] content = mapper.writeValueAsBytes(stored);
+        try (VerifiedDirectory base = openBaseDirectory(false);
+             VerifiedDirectory server = openServerDirectory(base, credentials.serverUrl(), false)) {
+            writeSecureFile(server, entry(CONFIG_FILE), content);
+        }
     }
 
     @Override
     public Optional<DeviceCredentials> loadCredentials(String serverUrl) throws Exception {
-        Path file = serverDir(serverUrl).resolve(CONFIG_FILE);
-        if (!Files.exists(file)) {
+        try (VerifiedDirectory base = openBaseDirectory(false);
+             VerifiedDirectory server = openServerDirectory(base, serverUrl, false)) {
+            byte[] content = readSecureFile(server, entry(CONFIG_FILE));
+            StoredCredentials stored = mapper.readValue(content, StoredCredentials.class);
+            return Optional.of(new DeviceCredentials(
+                stored.serverUrl(),
+                decryptToken(serverUrl, stored.accessToken()),
+                decryptToken(serverUrl, stored.refreshToken()),
+                stored.accessTokenExpiresAt(),
+                stored.keyId()
+            ));
+        } catch (NoSuchFileException ex) {
             return Optional.empty();
         }
-        StoredCredentials stored = mapper.readValue(file.toFile(), StoredCredentials.class);
-        return Optional.of(new DeviceCredentials(
-            stored.serverUrl(),
-            decryptToken(serverUrl, stored.accessToken()),
-            decryptToken(serverUrl, stored.refreshToken()),
-            stored.accessTokenExpiresAt(),
-            stored.keyId()
-        ));
     }
 
     @Override
     public void saveDpopPrivateKey(String serverUrl, String privateKeyJwk) throws Exception {
-        Path file = serverDir(serverUrl).resolve(DPOP_KEY_FILE);
-        Files.writeString(file, encryption.encrypt(serverUrl, privateKeyJwk), StandardCharsets.UTF_8);
-        restrictPermissions(file);
+        byte[] content = encryption.encrypt(serverUrl, privateKeyJwk).getBytes(StandardCharsets.UTF_8);
+        try (VerifiedDirectory base = openBaseDirectory(false);
+             VerifiedDirectory server = openServerDirectory(base, serverUrl, false)) {
+            writeSecureFile(server, entry(DPOP_KEY_FILE), content);
+        }
     }
 
     @Override
     public String loadDpopPrivateKey(String serverUrl) throws Exception {
-        Path file = serverDir(serverUrl).resolve(DPOP_KEY_FILE);
-        if (!Files.exists(file)) {
+        try (VerifiedDirectory base = openBaseDirectory(false);
+             VerifiedDirectory server = openServerDirectory(base, serverUrl, false)) {
+            String encrypted = new String(
+                readSecureFile(server, entry(DPOP_KEY_FILE)), StandardCharsets.UTF_8);
+            return encryption.decrypt(serverUrl, encrypted);
+        } catch (NoSuchFileException ex) {
             throw new IllegalStateException(
                 "DPoP key not found for " + serverUrl +
                 " — initialize and authorize this server first");
         }
-        String encrypted = Files.readString(file, StandardCharsets.UTF_8);
-        return encryption.decrypt(serverUrl, encrypted);
     }
 
     @Override
     public void setDefaultServer(String serverUrl) throws IOException {
-        ensureBaseDirExists();
-        Path file = baseDir.resolve(DEFAULTS_FILE);
-        mapper.writeValue(file.toFile(), new DefaultsRecord(serverUrl));
-        restrictPermissions(file);
+        byte[] content = mapper.writeValueAsBytes(new DefaultsRecord(serverUrl));
+        try (VerifiedDirectory base = openBaseDirectory(true)) {
+            writeSecureFile(base, entry(DEFAULTS_FILE), content);
+        }
     }
 
     @Override
     public Optional<String> getDefaultServer() throws IOException {
-        Path file = baseDir.resolve(DEFAULTS_FILE);
-        if (!Files.exists(file)) {
+        try (VerifiedDirectory base = openBaseDirectory(false)) {
+            DefaultsRecord rec = mapper.readValue(
+                readSecureFile(base, entry(DEFAULTS_FILE)), DefaultsRecord.class);
+            return Optional.ofNullable(rec.defaultServer())
+                .filter(s -> !s.isBlank());
+        } catch (NoSuchFileException ex) {
             return Optional.empty();
         }
-        DefaultsRecord rec = mapper.readValue(file.toFile(), DefaultsRecord.class);
-        return Optional.ofNullable(rec.defaultServer())
-            .filter(s -> !s.isBlank());
     }
 
     @Override
     public List<String> listServers() throws IOException {
-        if (!Files.exists(baseDir)) {
+        try (VerifiedDirectory base = openBaseDirectory(false)) {
+            List<String> servers = new ArrayList<>();
+            for (Path candidate : base.stream()) {
+                Path name = candidate.getFileName();
+                if (name == null) {
+                    continue;
+                }
+                try (VerifiedDirectory server = openChildDirectory(base, name, false, null)) {
+                    StoredCredentials stored = mapper.readValue(
+                        readSecureFile(server, entry(CONFIG_FILE)), StoredCredentials.class);
+                    if (stored.serverUrl() != null && !stored.serverUrl().isBlank()) {
+                        servers.add(stored.serverUrl());
+                    }
+                } catch (Exception ignored) {
+                    // Skip links, insecure directories, missing files, and malformed entries.
+                }
+            }
+            return List.copyOf(servers);
+        } catch (NoSuchFileException ex) {
             return List.of();
         }
-        List<String> servers = new ArrayList<>();
-        try (Stream<Path> stream = Files.list(baseDir)) {
-            stream.filter(Files::isDirectory).forEach(dir -> {
-                Path config = dir.resolve(CONFIG_FILE);
-                if (Files.exists(config)) {
-                    try {
-                        StoredCredentials stored = mapper.readValue(config.toFile(), StoredCredentials.class);
-                        if (stored.serverUrl() != null && !stored.serverUrl().isBlank()) {
-                            servers.add(stored.serverUrl());
-                        }
-                    }
-                    catch (Exception ignored) {
-                        // Skip malformed entries.
-                    }
-                }
-            });
-        }
-        return List.copyOf(servers);
     }
 
     protected Path serverDir(String serverUrl) {
-        return baseDir.resolve(toServerKey(serverUrl));
+        return baseDir.resolve(serverEntry(serverUrl));
     }
 
     public static String toServerKey(String serverUrl) {
@@ -172,14 +201,8 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
     }
 
     protected void ensureBaseDirExists() throws IOException {
-        if (!Files.exists(baseDir)) {
-            try {
-                Files.createDirectories(baseDir,
-                    PosixFilePermissions.asFileAttribute(
-                        PosixFilePermissions.fromString("rwx------")));
-            } catch (UnsupportedOperationException ex) {
-                Files.createDirectories(baseDir);
-            }
+        try (VerifiedDirectory ignored = openBaseDirectory(true)) {
+            // Opening verifies creation and security properties.
         }
     }
 
@@ -200,12 +223,363 @@ public abstract class AbstractFileDeviceStore implements DeviceStore {
         return encryption.decrypt(serverUrl, token.substring(ENC_PREFIX.length()));
     }
 
+    /**
+     * Retained for subclasses that use this helper for non-store files. Permission
+     * failures are surfaced instead of silently accepting a potentially public file.
+     */
     protected static void restrictPermissions(Path file) {
         try {
-            Files.setPosixFilePermissions(file,
-                Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-        } catch (UnsupportedOperationException | IOException ignored) {
-            // Best effort on non-POSIX systems.
+            Files.setAttribute(file, "posix:permissions", FILE_PERMISSIONS,
+                LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException ex) {
+            throw new UncheckedIOException("Could not restrict file permissions for " + file, ex);
+        } catch (UnsupportedOperationException ex) {
+            throw new IllegalStateException("POSIX file permissions are required", ex);
+        }
+    }
+
+    private VerifiedDirectory openBaseDirectory(boolean create) throws IOException {
+        SecureDirectoryStream<Path> stream = openSecureDirectory(secureBaseDir, create);
+        try {
+            UserPrincipal owner = verifyBaseDirectory(stream);
+            return new VerifiedDirectory(stream, owner);
+        } catch (IOException | RuntimeException ex) {
+            closeAfterFailure(stream, ex);
+            throw ex;
+        }
+    }
+
+    private VerifiedDirectory openServerDirectory(
+        VerifiedDirectory base, String serverUrl, boolean create
+    ) throws IOException {
+        Path name = serverEntry(serverUrl);
+        return openChildDirectory(base, name, create, secureBaseDir.resolve(name));
+    }
+
+    private VerifiedDirectory openChildDirectory(
+        VerifiedDirectory parent, Path name, boolean create, Path pathForCreate
+    ) throws IOException {
+        SecureDirectoryStream<Path> stream;
+        try {
+            stream = parent.stream().newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException ex) {
+            if (!create) {
+                throw ex;
+            }
+            createPrivateDirectory(pathForCreate);
+            stream = parent.stream().newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS);
+        }
+
+        try {
+            verifyPrivateDirectory(stream, parent.owner(), pathForCreate == null ? name : pathForCreate);
+            return new VerifiedDirectory(stream, parent.owner());
+        } catch (IOException | RuntimeException ex) {
+            closeAfterFailure(stream, ex);
+            throw ex;
+        }
+    }
+
+    private SecureDirectoryStream<Path> openSecureDirectory(Path directory, boolean create)
+        throws IOException {
+        Path root = directory.getRoot();
+        if (root == null) {
+            throw new IOException("Credential-store path has no filesystem root: " + directory);
+        }
+
+        DirectoryStream<Path> rootStream = Files.newDirectoryStream(root);
+        if (!(rootStream instanceof SecureDirectoryStream<?> secureRoot)) {
+            rootStream.close();
+            throw new IOException("Filesystem does not support secure directory operations: " + root);
+        }
+
+        @SuppressWarnings("unchecked")
+        SecureDirectoryStream<Path> current = (SecureDirectoryStream<Path>) secureRoot;
+        Path currentPath = root;
+        try {
+            for (Path component : root.relativize(directory)) {
+                SecureDirectoryStream<Path> next;
+                try {
+                    next = current.newDirectoryStream(component, LinkOption.NOFOLLOW_LINKS);
+                } catch (NoSuchFileException ex) {
+                    if (!create) {
+                        throw ex;
+                    }
+                    Path child = currentPath.resolve(component);
+                    createPrivateDirectory(child);
+                    next = current.newDirectoryStream(component, LinkOption.NOFOLLOW_LINKS);
+                }
+                SecureDirectoryStream<Path> previous = current;
+                current = next;
+                currentPath = currentPath.resolve(component);
+                previous.close();
+            }
+            return current;
+        } catch (IOException | RuntimeException ex) {
+            closeAfterFailure(current, ex);
+            throw ex;
+        }
+    }
+
+    private static void createPrivateDirectory(Path directory) throws IOException {
+        try {
+            Files.createDirectory(directory, DIRECTORY_ATTRIBUTE);
+        } catch (FileAlreadyExistsException ex) {
+            // A racing entry is accepted only if the descriptor-relative open validates it.
+        } catch (UnsupportedOperationException ex) {
+            throw new IOException("POSIX directory permissions are required for " + directory, ex);
+        }
+    }
+
+    private UserPrincipal verifyBaseDirectory(SecureDirectoryStream<Path> directory)
+        throws IOException {
+        PosixFileAttributes attributes = readDirectoryAttributes(directory);
+        verifyDirectoryTypeAndPermissions(attributes, secureBaseDir);
+
+        Path probe = entry(".sshteam-owner-" + UUID.randomUUID());
+        boolean created = false;
+        try {
+            Set<OpenOption> options = Set.of(
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS
+            );
+            try (SeekableByteChannel ignored = directory.newByteChannel(
+                    probe, options, FILE_ATTRIBUTE)) {
+                created = true;
+            }
+            PosixFileAttributes probeAttributes = readFileAttributes(directory, probe);
+            if (!probeAttributes.isRegularFile()
+                    || !probeAttributes.permissions().equals(FILE_PERMISSIONS)) {
+                throw new IOException("Filesystem did not create a private owner probe in "
+                    + secureBaseDir);
+            }
+            if (!attributes.owner().equals(probeAttributes.owner())) {
+                throw new IOException("Credential-store directory is not owned by the current process: "
+                    + secureBaseDir);
+            }
+            return attributes.owner();
+        } finally {
+            if (created) {
+                directory.deleteFile(probe);
+            }
+        }
+    }
+
+    private static void verifyPrivateDirectory(
+        SecureDirectoryStream<Path> directory, UserPrincipal expectedOwner, Path displayPath
+    ) throws IOException {
+        PosixFileAttributes attributes = readDirectoryAttributes(directory);
+        verifyDirectoryTypeAndPermissions(attributes, displayPath);
+        if (!expectedOwner.equals(attributes.owner())) {
+            throw new IOException("Credential-store directory has an unexpected owner: " + displayPath);
+        }
+    }
+
+    private static void verifyDirectoryTypeAndPermissions(
+        PosixFileAttributes attributes, Path displayPath
+    ) throws IOException {
+        if (!attributes.isDirectory()) {
+            throw new IOException("Credential-store path is not a directory: " + displayPath);
+        }
+        if (!attributes.permissions().equals(DIRECTORY_PERMISSIONS)) {
+            throw new IOException("Credential-store directory must have permissions rwx------: "
+                + displayPath);
+        }
+    }
+
+    private static PosixFileAttributes readDirectoryAttributes(
+        SecureDirectoryStream<Path> directory
+    ) throws IOException {
+        PosixFileAttributeView view = directory.getFileAttributeView(PosixFileAttributeView.class);
+        if (view == null) {
+            throw new IOException("Filesystem does not expose POSIX directory attributes");
+        }
+        return view.readAttributes();
+    }
+
+    private static PosixFileAttributes readFileAttributes(
+        SecureDirectoryStream<Path> directory, Path file
+    ) throws IOException {
+        PosixFileAttributeView view = directory.getFileAttributeView(
+            file, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (view == null) {
+            throw new IOException("Filesystem does not expose POSIX file attributes for " + file);
+        }
+        return view.readAttributes();
+    }
+
+    private static void verifyPrivateFile(
+        VerifiedDirectory directory, Path file
+    ) throws IOException {
+        PosixFileAttributes attributes = readFileAttributes(directory.stream(), file);
+        if (!attributes.isRegularFile()) {
+            throw new IOException("Refusing non-regular credential-store file: " + file);
+        }
+        if (!directory.owner().equals(attributes.owner())) {
+            throw new IOException("Credential-store file has an unexpected owner: " + file);
+        }
+        if (!attributes.permissions().equals(FILE_PERMISSIONS)) {
+            throw new IOException("Credential-store file must have permissions rw-------: " + file);
+        }
+    }
+
+    private static byte[] readSecureFile(VerifiedDirectory directory, Path file)
+        throws IOException {
+        verifyPrivateFile(directory, file);
+        Set<OpenOption> options = Set.of(
+            StandardOpenOption.READ,
+            LinkOption.NOFOLLOW_LINKS
+        );
+        try (SeekableByteChannel channel = directory.stream().newByteChannel(file, options)) {
+            return java.nio.channels.Channels.newInputStream(channel).readAllBytes();
+        }
+    }
+
+    private static void writeSecureFile(
+        VerifiedDirectory directory, Path file, byte[] content
+    ) throws IOException {
+        boolean existed = true;
+        try {
+            verifyPrivateFile(directory, file);
+        } catch (NoSuchFileException ex) {
+            existed = false;
+        }
+
+        Path temporary = privateSibling(file, "tmp");
+        Path backup = privateSibling(file, "old");
+        Set<OpenOption> options = Set.of(
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+            LinkOption.NOFOLLOW_LINKS
+        );
+        boolean temporaryPresent = false;
+        try {
+            try (SeekableByteChannel channel = directory.stream().newByteChannel(
+                    temporary, options, FILE_ATTRIBUTE)) {
+                temporaryPresent = true;
+                if (!(channel instanceof FileChannel fileChannel)) {
+                    throw new IOException("Filesystem does not support durable credential-store writes");
+                }
+                ByteBuffer buffer = ByteBuffer.wrap(content);
+                while (buffer.hasRemaining()) {
+                    fileChannel.write(buffer);
+                }
+                fileChannel.force(true);
+            }
+        } catch (IOException | RuntimeException failure) {
+            try {
+                directory.stream().deleteFile(temporary);
+            } catch (NoSuchFileException ignored) {
+                // The failed creation left no entry to clean up.
+            } catch (IOException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+
+        if (!temporaryPresent) {
+            // Defensive: a successful channel open always marks the temporary entry present.
+            try {
+                directory.stream().deleteFile(temporary);
+            } catch (NoSuchFileException ignored) {
+                // Nothing was created.
+            }
+            throw new IOException("Credential-store temporary file was not created");
+        }
+
+        boolean backupPresent = false;
+        try {
+            verifyPrivateFile(directory, temporary);
+            if (existed) {
+                // Recheck immediately before replacing an existing entry.
+                verifyPrivateFile(directory, file);
+                directory.stream().move(file, directory.stream(), backup);
+                backupPresent = true;
+            }
+
+            try {
+                directory.stream().move(temporary, directory.stream(), file);
+                temporaryPresent = false;
+            } catch (IOException moveFailure) {
+                if (backupPresent) {
+                    try {
+                        directory.stream().move(backup, directory.stream(), file);
+                        backupPresent = false;
+                    } catch (IOException rollbackFailure) {
+                        moveFailure.addSuppressed(rollbackFailure);
+                    }
+                }
+                throw moveFailure;
+            }
+
+            try {
+                verifyPrivateFile(directory, file);
+            } catch (IOException verificationFailure) {
+                try {
+                    directory.stream().deleteFile(file);
+                    if (backupPresent) {
+                        directory.stream().move(backup, directory.stream(), file);
+                        backupPresent = false;
+                    }
+                } catch (IOException rollbackFailure) {
+                    verificationFailure.addSuppressed(rollbackFailure);
+                }
+                throw verificationFailure;
+            }
+
+            if (backupPresent) {
+                directory.stream().deleteFile(backup);
+            }
+        } finally {
+            if (temporaryPresent) {
+                try {
+                    directory.stream().deleteFile(temporary);
+                } catch (NoSuchFileException ignored) {
+                    // A successful move already removed the temporary entry.
+                }
+            }
+        }
+    }
+
+    private static Path privateSibling(Path file, String purpose) {
+        return file.getFileSystem().getPath(
+            "." + file + "." + purpose + "-" + UUID.randomUUID());
+    }
+
+    private Path serverEntry(String serverUrl) {
+        String key = toServerKey(serverUrl);
+        Path entry = baseDir.getFileSystem().getPath(key);
+        if (entry.isAbsolute()
+                || entry.getNameCount() != 1
+                || entry.toString().isBlank()
+                || ".".equals(entry.toString())
+                || "..".equals(entry.toString())) {
+            throw new IllegalArgumentException("Server URL does not map to a safe store entry");
+        }
+        return entry;
+    }
+
+    private Path entry(String name) {
+        return baseDir.getFileSystem().getPath(name);
+    }
+
+    private static void closeAfterFailure(
+        SecureDirectoryStream<Path> directory, Exception failure
+    ) {
+        try {
+            directory.close();
+        } catch (IOException closeFailure) {
+            failure.addSuppressed(closeFailure);
+        }
+    }
+
+    private record VerifiedDirectory(
+        SecureDirectoryStream<Path> stream,
+        UserPrincipal owner
+    ) implements AutoCloseable {
+        @Override
+        public void close() throws IOException {
+            stream.close();
         }
     }
 
